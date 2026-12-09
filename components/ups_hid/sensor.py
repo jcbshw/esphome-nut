@@ -11,6 +11,8 @@ from esphome.const import (
     DEVICE_CLASS_POWER_FACTOR,
     DEVICE_CLASS_DURATION,
     DEVICE_CLASS_POWER,
+    DEVICE_CLASS_TEMPERATURE,
+    DEVICE_CLASS_FREQUENCY,
     DEVICE_CLASS_EMPTY,
     UNIT_PERCENT,
     UNIT_VOLT,
@@ -18,6 +20,7 @@ from esphome.const import (
     UNIT_HERTZ,
     UNIT_WATT,
     UNIT_SECOND,
+    UNIT_CELSIUS,
 )
 
 
@@ -43,18 +46,39 @@ SENSOR_TYPES = {
         "device_class": DEVICE_CLASS_VOLTAGE,
         "accuracy_decimals": 1,
     },
+    "output_voltage_nominal": {
+        "unit": UNIT_VOLT,
+        "device_class": DEVICE_CLASS_VOLTAGE,
+        "accuracy_decimals": 0,
+    },
+    "output_frequency": {
+        "unit": UNIT_HERTZ,
+        "device_class": DEVICE_CLASS_FREQUENCY,
+        "accuracy_decimals": 1,
+    },
+    "temperature": {
+        "unit": UNIT_CELSIUS,
+        "device_class": DEVICE_CLASS_TEMPERATURE,
+        "accuracy_decimals": 1,
+    },
     "load_percent": {
         "unit": UNIT_PERCENT,
         "device_class": DEVICE_CLASS_POWER_FACTOR,
-        "accuracy_decimals": 0,
+        "accuracy_decimals": 1,
+    },
+    "ups_realpower": {
+        "unit": UNIT_WATT,
+        "device_class": DEVICE_CLASS_POWER,
+        "accuracy_decimals": 1,
     },
     "runtime": {
         "unit": UNIT_MINUTE,
         "device_class": DEVICE_CLASS_DURATION,
-        "accuracy_decimals": 0,
+        "accuracy_decimals": 1,
     },
     "frequency": {
         "unit": UNIT_HERTZ,
+        "device_class": DEVICE_CLASS_FREQUENCY,
         "accuracy_decimals": 1,
     },
     "battery_voltage": {

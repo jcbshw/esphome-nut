@@ -102,13 +102,18 @@ namespace esphome
       bool is_on_battery() const;  
       bool is_low_battery() const;
       bool is_charging() const;
+      bool is_discharging() const;
       bool has_fault() const;
       bool is_overloaded() const;
+      bool is_buck() const;
+      bool is_boost() const;
+      bool needs_battery_replacement() const;
       float get_battery_level() const;
       float get_input_voltage() const;
       float get_output_voltage() const;
       float get_load_percent() const;
       float get_runtime_minutes() const;
+      float get_temperature() const;
       
       // Test control methods
       bool start_battery_test_quick();
@@ -215,6 +220,7 @@ namespace esphome
                              const uint8_t* data, size_t data_len,
                              uint32_t timeout_ms = 1000);
       esp_err_t get_string_descriptor(uint8_t string_index, std::string& result);
+      esp_err_t get_hid_report_descriptor(std::vector<uint8_t>& descriptor);
       
       // Transport information
       bool is_connected() const;

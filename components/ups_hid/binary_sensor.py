@@ -37,6 +37,18 @@ BINARY_SENSOR_TYPES = {
     "charging": {
         "device_class": DEVICE_CLASS_BATTERY,
     },
+    "discharging": {
+        "device_class": DEVICE_CLASS_BATTERY,
+    },
+    "replace_battery": {
+        "device_class": DEVICE_CLASS_PROBLEM,
+    },
+    "buck": {
+        "device_class": DEVICE_CLASS_POWER,
+    },
+    "boost": {
+        "device_class": DEVICE_CLASS_POWER,
+    },
 }
 
 

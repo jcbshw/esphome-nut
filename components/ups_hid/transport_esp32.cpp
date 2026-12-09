@@ -408,6 +408,97 @@ esp_err_t Esp32UsbTransport::get_string_descriptor(uint8_t string_index,
     return ret;
 }
 
+esp_err_t Esp32UsbTransport::get_hid_report_descriptor(std::vector<uint8_t>& descriptor) {
+    descriptor.clear();
+    if (!device_.dev_hdl || !device_.client_hdl) {
+        ESP_LOGE(ESP32_USB_TAG, "HID Report Descriptor: No device handle");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    // Request exact length advertised by the HID class descriptor, or a safe upper bound.
+    uint16_t req_len = device_.hid_report_desc_len > 0 ? device_.hid_report_desc_len : 2048;
+    if (req_len > 4096) {
+        req_len = 4096;
+    }
+
+    ESP_LOGD(ESP32_USB_TAG, "Requesting HID Report Descriptor (interface=%u, len=%u)",
+             device_.interface_num, req_len);
+
+    const uint8_t bmRequestType = USB_BM_REQUEST_TYPE_DIR_IN |
+                                  USB_BM_REQUEST_TYPE_TYPE_STANDARD |
+                                  USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
+    const uint8_t bRequest = USB_B_REQUEST_GET_DESCRIPTOR;
+    const uint16_t wValue = (0x22 << 8) | 0x00;  // HID Report Descriptor (0x22), index 0
+    const uint16_t wIndex = device_.interface_num;
+    const uint32_t timeout_ms = 3000;
+
+    usb_transfer_t *transfer = nullptr;
+    size_t transfer_size = sizeof(usb_setup_packet_t) + req_len;
+    esp_err_t ret = usb_host_transfer_alloc(transfer_size, 0, &transfer);
+    if (ret != ESP_OK) {
+        set_last_error("Failed to allocate HID report descriptor transfer: " + std::string(esp_err_to_name(ret)));
+        return ret;
+    }
+
+    transfer->device_handle = device_.dev_hdl;
+    transfer->bEndpointAddress = 0;
+    transfer->num_bytes = transfer_size;
+    transfer->timeout_ms = timeout_ms;
+
+    usb_setup_packet_t *setup = (usb_setup_packet_t *)transfer->data_buffer;
+    setup->bmRequestType = bmRequestType;
+    setup->bRequest = bRequest;
+    setup->wValue = wValue;
+    setup->wIndex = wIndex;
+    setup->wLength = req_len;
+
+    SemaphoreHandle_t done_sem = xSemaphoreCreateBinary();
+    if (!done_sem) {
+        usb_host_transfer_free(transfer);
+        return ESP_ERR_NO_MEM;
+    }
+
+    struct {
+        SemaphoreHandle_t sem;
+        esp_err_t result;
+        size_t actual_bytes;
+    } ctx = {done_sem, ESP_ERR_TIMEOUT, 0};
+
+    transfer->context = &ctx;
+    transfer->callback = [](usb_transfer_t *t) {
+        auto *c = static_cast<decltype(ctx) *>(t->context);
+        c->result = (t->status == USB_TRANSFER_STATUS_COMPLETED) ? ESP_OK : ESP_FAIL;
+        c->actual_bytes = t->actual_num_bytes;
+        xSemaphoreGive(c->sem);
+    };
+
+    ret = usb_host_transfer_submit_control(device_.client_hdl, transfer);
+    if (ret == ESP_OK) {
+        if (xSemaphoreTake(done_sem, pdMS_TO_TICKS(timeout_ms + 500)) == pdTRUE) {
+            ret = ctx.result;
+            if (ret == ESP_OK && ctx.actual_bytes > sizeof(usb_setup_packet_t)) {
+                size_t desc_len = ctx.actual_bytes - sizeof(usb_setup_packet_t);
+                const uint8_t *desc_ptr = transfer->data_buffer + sizeof(usb_setup_packet_t);
+                descriptor.assign(desc_ptr, desc_ptr + desc_len);
+                ESP_LOGI(ESP32_USB_TAG, "Fetched HID Report Descriptor: %zu bytes (advertised %u)",
+                         desc_len, device_.hid_report_desc_len);
+            } else {
+                ESP_LOGW(ESP32_USB_TAG, "HID Report Descriptor transfer failed or empty (actual=%zu)", ctx.actual_bytes);
+                ret = ESP_FAIL;
+            }
+        } else {
+            ESP_LOGW(ESP32_USB_TAG, "HID Report Descriptor transfer timeout");
+            ret = ESP_ERR_TIMEOUT;
+        }
+    } else {
+        ESP_LOGW(ESP32_USB_TAG, "Failed to submit HID Report Descriptor transfer: %s", esp_err_to_name(ret));
+    }
+
+    vSemaphoreDelete(done_sem);
+    usb_host_transfer_free(transfer);
+    return ret;
+}
+
 std::string Esp32UsbTransport::get_last_error() const {
     std::lock_guard<std::mutex> lock(error_mutex_);
     return last_error_;
@@ -547,6 +638,41 @@ esp_err_t Esp32UsbTransport::claim_interface() {
     if (!intf_desc || intf_desc->bInterfaceClass != USB_CLASS_HID) {
         set_last_error("No HID interface found");
         return ESP_ERR_NOT_FOUND;
+    }
+
+    // Parse HID class descriptor (type 0x21) following the HID interface descriptor
+    // to obtain wDescriptorLength for the HID Report Descriptor (type 0x22).
+    device_.hid_report_desc_len = 0;
+    const uint8_t *raw_cfg = reinterpret_cast<const uint8_t *>(config_desc);
+    const size_t total_len = config_desc->wTotalLength;
+    size_t pos = static_cast<size_t>(reinterpret_cast<const uint8_t *>(intf_desc) - raw_cfg) + intf_desc->bLength;
+    while (pos + 2 <= total_len) {
+        uint8_t d_len = raw_cfg[pos];
+        uint8_t d_type = raw_cfg[pos + 1];
+        if (d_len < 2 || pos + d_len > total_len) {
+            break;
+        }
+        if (d_type == USB_B_DESCRIPTOR_TYPE_INTERFACE) {
+            break;  // Reached next interface
+        }
+        if (d_type == 0x21 && d_len >= 9) {  // HID class descriptor
+            uint8_t num_descs = raw_cfg[pos + 5];
+            for (uint8_t k = 0; k < num_descs; k++) {
+                size_t entry = pos + 6 + k * 3;
+                if (entry + 3 > pos + d_len) {
+                    break;
+                }
+                if (raw_cfg[entry] == 0x22) {  // HID Report Descriptor
+                    device_.hid_report_desc_len = static_cast<uint16_t>(raw_cfg[entry + 1]) |
+                                                  (static_cast<uint16_t>(raw_cfg[entry + 2]) << 8);
+                    ESP_LOGD(ESP32_USB_TAG, "HID class descriptor reports wDescriptorLength=%u",
+                             device_.hid_report_desc_len);
+                    break;
+                }
+            }
+            break;
+        }
+        pos += d_len;
     }
     
     ret = usb_host_interface_claim(device_.client_hdl, device_.dev_hdl, 

@@ -165,16 +165,35 @@ bool ApcHidProtocol::initialize() {
     ESP_LOGE(APC_HID_TAG, "Failed to initialize HID communication");
     return false;
   }
+
+  // Attempt to fetch and parse the USB HID Report Descriptor for dynamic field discovery
+  load_hid_descriptor();
   
   // Read basic device information
-  read_device_info();
+  if (!descriptor_loaded_) {
+    read_device_info();
+  }
   
-  ESP_LOGI(APC_HID_TAG, "APC HID Protocol initialized successfully");
+  ESP_LOGI(APC_HID_TAG, "APC HID Protocol initialized successfully (dynamic_descriptor=%s)",
+           descriptor_loaded_ ? "yes" : "no");
   return true;
 }
 
 bool ApcHidProtocol::read_data(UpsData &data) {
   ESP_LOGV(APC_HID_TAG, "Reading APC HID UPS data...");
+
+  if (!descriptor_attempted_) {
+    load_hid_descriptor();
+  }
+  if (descriptor_loaded_ && desc_map_.has_core_fields()) {
+    if (read_data_via_descriptor(data)) {
+      if (data.test.ups_test_result.empty()) {
+        data.test.ups_test_result = test::RESULT_NO_TEST;
+      }
+      return true;
+    }
+    ESP_LOGW(APC_HID_TAG, "Descriptor-driven read failed, falling back to static report map");
+  }
   
   bool success = false;
   smart_status_applied_ = false;
@@ -408,6 +427,18 @@ void ApcHidProtocol::apply_smart_present_status(const HidReport &report, UpsData
   bool need_replacement = (b1 & 0x02) != 0;
   bool overload = (b1 & 0x04) != 0;
 
+  // Store authoritative flags
+  data.power.has_status_flags = true;
+  data.power.ac_present = ac_present;
+  data.power.overload = overload;
+  data.battery.has_status_flags = true;
+  data.battery.is_charging = charging;
+  data.battery.is_discharging = discharging;
+  data.battery.below_capacity = below_capacity;
+  data.battery.shutdown_imminent = shutdown_imminent;
+  data.battery.need_replacement = need_replacement;
+  data.battery.present = battery_present;
+
   // Same rule as Back-UPS PresentStatus: Online only when AC is present and
   // the unit is not discharging. Existing Online/On Battery sensors follow
   // input voltage, so clear it when this is not Online.
@@ -503,6 +534,682 @@ bool ApcHidProtocol::read_smart_ups_reports(UpsData &data) {
            parent_->get_vendor_id(), parent_->get_product_id(),
            data.power.input_voltage, data.power.load_percent, data.battery.runtime_minutes,
            data.power.status.c_str());
+  return any;
+}
+
+static std::string map_apc_line_fail_cause(int32_t code) {
+  switch (code) {
+    case 0: return "No transfers since turnon";
+    case 1: return "High line voltage";
+    case 2: return "Brownout";
+    case 3: return "Blackout";
+    case 4: return "Small temporary power drop";
+    case 5: return "Large temporary power drop";
+    case 6: return "Small spike";
+    case 7: return "Large spike";
+    case 8: return "UPS self test";
+    case 9: return "Excessive input voltage fluctuation";
+    case 10: return "Line frequency out of range";
+    case 11: return "Input notch";
+    case 12: return "Internal UPS fault";
+    default: {
+      char buf[32];
+      snprintf(buf, sizeof(buf), "Unknown (%d)", static_cast<int>(code));
+      return std::string(buf);
+    }
+  }
+}
+
+static std::string map_hid_test_result(int32_t code) {
+  switch (code) {
+    case 1: return test::RESULT_DONE_PASSED;
+    case 2: return test::RESULT_DONE_WARNING;
+    case 3: return test::RESULT_DONE_ERROR;
+    case 4: return test::RESULT_ABORTED;
+    case 5: return test::RESULT_IN_PROGRESS;
+    case 6: return test::RESULT_NO_TEST;
+    default: return "";
+  }
+}
+
+static std::string map_hid_beeper_status(int32_t code) {
+  switch (code) {
+    case 1: return "disabled";
+    case 2: return "enabled";
+    case 3: return "muted";
+    default: return "";
+  }
+}
+
+static std::string map_apc_sensitivity(int32_t code) {
+  // NUT apc-hid.c & apcupsd mapping for 0xFF860061 (APCSensitivity):
+  // 0 = Low, 1 = Medium, 2 = High
+  switch (code) {
+    case 0: return sensitivity::LOW;
+    case 1: return "medium";
+    case 2: return sensitivity::HIGH;
+    default: return "";
+  }
+}
+
+bool ApcHidProtocol::load_hid_descriptor() {
+  descriptor_attempted_ = true;
+  descriptor_loaded_ = false;
+  hid_desc_.clear();
+  desc_map_ = DescriptorMap{};
+
+  std::vector<uint8_t> raw_desc;
+  esp_err_t ret = parent_->get_hid_report_descriptor(raw_desc);
+  if (ret != ESP_OK || raw_desc.empty()) {
+    ESP_LOGD(APC_HID_TAG, "HID Report Descriptor unavailable (%s), using static report map",
+             esp_err_to_name(ret));
+    return false;
+  }
+
+  if (!hid_desc_.parse(raw_desc.data(), raw_desc.size())) {
+    ESP_LOGW(APC_HID_TAG, "Failed to parse HID Report Descriptor (%zu bytes)", raw_desc.size());
+    return false;
+  }
+
+  hid_desc_.log_fields(APC_HID_TAG);
+  build_descriptor_map();
+
+  if (!desc_map_.has_core_fields()) {
+    ESP_LOGW(APC_HID_TAG, "HID Report Descriptor missing core UPS fields, falling back to static map");
+    return false;
+  }
+
+  descriptor_loaded_ = true;
+  ESP_LOGI(APC_HID_TAG,
+           "Dynamic HID map ready: inV=0x%02X outV=0x%02X batV=0x%02X temp=0x%02X load=0x%02X "
+           "bat%%=0x%02X rt=0x%02X inHz=0x%02X outHz=0x%02X xfer=0x%02X",
+           desc_map_.input_voltage ? desc_map_.input_voltage->report_id : 0,
+           desc_map_.output_voltage ? desc_map_.output_voltage->report_id : 0,
+           desc_map_.battery_voltage ? desc_map_.battery_voltage->report_id : 0,
+           desc_map_.battery_temperature ? desc_map_.battery_temperature->report_id : 0,
+           desc_map_.load_percent ? desc_map_.load_percent->report_id : 0,
+           desc_map_.battery_level ? desc_map_.battery_level->report_id : 0,
+           desc_map_.battery_runtime ? desc_map_.battery_runtime->report_id : 0,
+           desc_map_.input_frequency ? desc_map_.input_frequency->report_id : 0,
+           desc_map_.output_frequency ? desc_map_.output_frequency->report_id : 0,
+           desc_map_.line_fail_cause ? desc_map_.line_fail_cause->report_id : 0);
+  return true;
+}
+
+void ApcHidProtocol::build_descriptor_map() {
+  desc_map_ = DescriptorMap{};
+
+  const uint32_t U_INPUT = HID_USAGE_POW(HID_USAGE_POW_INPUT);
+  const uint32_t U_OUTPUT = HID_USAGE_POW(HID_USAGE_POW_OUTPUT);
+  const uint32_t U_BATTERY = HID_USAGE_POW(HID_USAGE_POW_BATTERY);
+  const uint32_t U_PWR_SUM = HID_USAGE_POW(HID_USAGE_POW_POWER_SUMMARY);
+  const uint32_t U_PWR_CONV = HID_USAGE_POW(HID_USAGE_POW_POWER_CONVERTER);
+  const uint32_t U_PRESENT_STATUS = HID_USAGE_POW(HID_USAGE_POW_PRESENT_STATUS);
+
+  const uint32_t U_VOLTAGE = HID_USAGE_POW(HID_USAGE_POW_VOLTAGE);
+  const uint32_t U_CONFIG_VOLTAGE = HID_USAGE_POW(HID_USAGE_POW_CONFIG_VOLTAGE);
+  const uint32_t U_FREQUENCY = HID_USAGE_POW(HID_USAGE_POW_FREQUENCY);
+  const uint32_t U_PERCENT_LOAD = HID_USAGE_POW(HID_USAGE_POW_PERCENT_LOAD);
+  const uint32_t U_TEMPERATURE = HID_USAGE_POW(HID_USAGE_POW_TEMPERATURE);
+  const uint32_t U_CONFIG_ACTIVE_PWR = HID_USAGE_POW(HID_USAGE_POW_CONFIG_ACTIVE_POWER);
+  const uint32_t U_CONFIG_APPARENT_PWR = HID_USAGE_POW(HID_USAGE_POW_CONFIG_APPARENT_POWER);
+  const uint32_t U_LOW_XFER = HID_USAGE_POW(HID_USAGE_POW_LOW_VOLTAGE_TRANSFER);
+  const uint32_t U_HIGH_XFER = HID_USAGE_POW(HID_USAGE_POW_HIGH_VOLTAGE_TRANSFER);
+  const uint32_t U_DELAY_REBOOT = HID_USAGE_POW(HID_USAGE_POW_DELAY_BEFORE_REBOOT);
+  const uint32_t U_DELAY_STARTUP = HID_USAGE_POW(HID_USAGE_POW_DELAY_BEFORE_STARTUP);
+  const uint32_t U_DELAY_SHUTDOWN = HID_USAGE_POW(HID_USAGE_POW_DELAY_BEFORE_SHUTDOWN);
+  const uint32_t U_TEST = HID_USAGE_POW(HID_USAGE_POW_TEST);
+  const uint32_t U_ALARM = HID_USAGE_POW(HID_USAGE_POW_AUDIBLE_ALARM_CONTROL);
+
+  // Input metrics
+  desc_map_.input_voltage = hid_desc_.find_by_suffix({U_INPUT, U_VOLTAGE}, HID_REPORT_TYPE_FEATURE);
+  desc_map_.input_voltage_nominal = hid_desc_.find_by_suffix({U_INPUT, U_CONFIG_VOLTAGE}, HID_REPORT_TYPE_FEATURE);
+  desc_map_.input_frequency = hid_desc_.find_by_suffix({U_INPUT, U_FREQUENCY}, HID_REPORT_TYPE_FEATURE);
+  desc_map_.input_transfer_low = hid_desc_.find_by_suffix({U_INPUT, U_LOW_XFER}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.input_transfer_low) {
+    // Classic Smart-UPS places LowVoltageTransfer under UPS.Output
+    desc_map_.input_transfer_low = hid_desc_.find_by_suffix({U_OUTPUT, U_LOW_XFER}, HID_REPORT_TYPE_FEATURE);
+  }
+  if (!desc_map_.input_transfer_low) {
+    desc_map_.input_transfer_low = hid_desc_.find_by_suffix({U_LOW_XFER}, HID_REPORT_TYPE_FEATURE);
+  }
+  desc_map_.input_transfer_high = hid_desc_.find_by_suffix({U_INPUT, U_HIGH_XFER}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.input_transfer_high) {
+    // Classic Smart-UPS places HighVoltageTransfer under UPS.Output
+    desc_map_.input_transfer_high = hid_desc_.find_by_suffix({U_OUTPUT, U_HIGH_XFER}, HID_REPORT_TYPE_FEATURE);
+  }
+  if (!desc_map_.input_transfer_high) {
+    desc_map_.input_transfer_high = hid_desc_.find_by_suffix({U_HIGH_XFER}, HID_REPORT_TYPE_FEATURE);
+  }
+  desc_map_.input_sensitivity = hid_desc_.find_by_suffix({U_INPUT, HID_USAGE_APC(HID_USAGE_APC_SENSITIVITY)}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.input_sensitivity) {
+    desc_map_.input_sensitivity = hid_desc_.find_by_suffix({HID_USAGE_APC(HID_USAGE_APC_SENSITIVITY)}, HID_REPORT_TYPE_FEATURE);
+  }
+  desc_map_.line_fail_cause = hid_desc_.find_by_suffix({U_INPUT, HID_USAGE_APC(HID_USAGE_APC_LINE_FAIL_CAUSE)}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.line_fail_cause) {
+    desc_map_.line_fail_cause = hid_desc_.find_by_suffix({HID_USAGE_APC(HID_USAGE_APC_LINE_FAIL_CAUSE)}, HID_REPORT_TYPE_FEATURE);
+  }
+
+  // Output metrics
+  desc_map_.output_voltage = hid_desc_.find_by_suffix({U_OUTPUT, U_VOLTAGE}, HID_REPORT_TYPE_FEATURE);
+  desc_map_.output_voltage_nominal = hid_desc_.find_by_suffix({U_OUTPUT, U_CONFIG_VOLTAGE}, HID_REPORT_TYPE_FEATURE);
+  desc_map_.output_frequency = hid_desc_.find_by_suffix({U_OUTPUT, U_FREQUENCY}, HID_REPORT_TYPE_FEATURE);
+  desc_map_.load_percent = hid_desc_.find_by_suffix({U_OUTPUT, U_PERCENT_LOAD}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.load_percent) {
+    desc_map_.load_percent = hid_desc_.find_by_suffix({U_PWR_CONV, U_PERCENT_LOAD}, HID_REPORT_TYPE_FEATURE);
+  }
+  if (!desc_map_.load_percent) {
+    desc_map_.load_percent = hid_desc_.find_by_suffix({U_PERCENT_LOAD}, HID_REPORT_TYPE_FEATURE);
+  }
+  desc_map_.realpower_nominal = hid_desc_.find_by_suffix({U_OUTPUT, U_CONFIG_ACTIVE_PWR}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.realpower_nominal) {
+    desc_map_.realpower_nominal = hid_desc_.find_by_suffix({U_CONFIG_ACTIVE_PWR}, HID_REPORT_TYPE_FEATURE);
+  }
+  desc_map_.apparent_power_nominal = hid_desc_.find_by_suffix({U_OUTPUT, U_CONFIG_APPARENT_PWR}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.apparent_power_nominal) {
+    desc_map_.apparent_power_nominal = hid_desc_.find_by_suffix({U_CONFIG_APPARENT_PWR}, HID_REPORT_TYPE_FEATURE);
+  }
+
+  // Battery & thermal metrics
+  desc_map_.battery_level = hid_desc_.find_by_suffix({U_PWR_SUM, HID_USAGE_BAT(HID_USAGE_BAT_REMAINING_CAPACITY)}, HID_REPORT_TYPE_INPUT);
+  if (!desc_map_.battery_level) {
+    desc_map_.battery_level = hid_desc_.find_by_suffix({U_BATTERY, HID_USAGE_BAT(HID_USAGE_BAT_REMAINING_CAPACITY)}, HID_REPORT_TYPE_FEATURE);
+  }
+  desc_map_.battery_runtime = hid_desc_.find_by_suffix({U_PWR_SUM, HID_USAGE_BAT(HID_USAGE_BAT_RUN_TIME_TO_EMPTY)}, HID_REPORT_TYPE_INPUT);
+  desc_map_.battery_runtime_alt = hid_desc_.find_by_suffix({U_BATTERY, HID_USAGE_BAT(HID_USAGE_BAT_RUN_TIME_TO_EMPTY)}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.battery_runtime) {
+    desc_map_.battery_runtime = desc_map_.battery_runtime_alt;
+  }
+  desc_map_.battery_runtime_low = hid_desc_.find_by_suffix({U_BATTERY, HID_USAGE_BAT(HID_USAGE_BAT_REMAINING_TIME_LIMIT)}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.battery_runtime_low) {
+    desc_map_.battery_runtime_low = hid_desc_.find_by_suffix({U_PWR_SUM, HID_USAGE_BAT(HID_USAGE_BAT_REMAINING_TIME_LIMIT)}, HID_REPORT_TYPE_FEATURE);
+  }
+  desc_map_.battery_voltage = hid_desc_.find_by_suffix({U_BATTERY, U_VOLTAGE}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.battery_voltage) {
+    desc_map_.battery_voltage = hid_desc_.find_by_suffix({U_PWR_SUM, U_VOLTAGE}, HID_REPORT_TYPE_FEATURE);
+  }
+  desc_map_.battery_voltage_nominal = hid_desc_.find_by_suffix({U_BATTERY, U_CONFIG_VOLTAGE}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.battery_voltage_nominal) {
+    desc_map_.battery_voltage_nominal = hid_desc_.find_by_suffix({U_PWR_SUM, U_CONFIG_VOLTAGE}, HID_REPORT_TYPE_FEATURE);
+  }
+  desc_map_.battery_temperature = hid_desc_.find_by_suffix({U_BATTERY, U_TEMPERATURE}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.battery_temperature) {
+    desc_map_.battery_temperature = hid_desc_.find_by_suffix({U_TEMPERATURE}, HID_REPORT_TYPE_FEATURE);
+  }
+  desc_map_.battery_charge_low = hid_desc_.find_by_suffix({U_PWR_SUM, HID_USAGE_BAT(HID_USAGE_BAT_REMAINING_CAPACITY_LIMIT)}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.battery_charge_low) {
+    desc_map_.battery_charge_low = hid_desc_.find_by_suffix({U_BATTERY, HID_USAGE_BAT(HID_USAGE_BAT_REMAINING_CAPACITY_LIMIT)}, HID_REPORT_TYPE_FEATURE);
+  }
+  desc_map_.battery_charge_warning = hid_desc_.find_by_suffix({U_PWR_SUM, HID_USAGE_BAT(HID_USAGE_BAT_WARNING_CAPACITY_LIMIT)}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.battery_charge_warning) {
+    desc_map_.battery_charge_warning = hid_desc_.find_by_suffix({U_BATTERY, HID_USAGE_BAT(HID_USAGE_BAT_WARNING_CAPACITY_LIMIT)}, HID_REPORT_TYPE_FEATURE);
+  }
+  desc_map_.battery_mfr_date = hid_desc_.find_by_suffix({U_BATTERY, HID_USAGE_BAT(HID_USAGE_BAT_MANUFACTURE_DATE)}, HID_REPORT_TYPE_FEATURE);
+  desc_map_.battery_chemistry = hid_desc_.find_by_suffix({U_PWR_SUM, HID_USAGE_BAT(HID_USAGE_BAT_I_DEVICE_CHEMISTRY)}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.battery_chemistry) {
+    desc_map_.battery_chemistry = hid_desc_.find_by_suffix({HID_USAGE_BAT(HID_USAGE_BAT_I_DEVICE_CHEMISTRY)}, HID_REPORT_TYPE_FEATURE);
+  }
+
+  // Device, config, tests, timers
+  desc_map_.ups_mfr_date = hid_desc_.find_by_suffix({U_PWR_SUM, HID_USAGE_BAT(HID_USAGE_BAT_MANUFACTURE_DATE)}, HID_REPORT_TYPE_FEATURE);
+  desc_map_.audible_alarm = hid_desc_.find_by_suffix({U_PWR_SUM, U_ALARM}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.audible_alarm) {
+    desc_map_.audible_alarm = hid_desc_.find_by_suffix({U_ALARM}, HID_REPORT_TYPE_FEATURE);
+  }
+  desc_map_.battery_test = hid_desc_.find_by_suffix({U_BATTERY, U_TEST}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.battery_test) {
+    desc_map_.battery_test = hid_desc_.find_by_suffix({U_TEST}, HID_REPORT_TYPE_FEATURE);
+  }
+  desc_map_.delay_shutdown = hid_desc_.find_by_suffix({U_OUTPUT, U_DELAY_SHUTDOWN}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.delay_shutdown) {
+    desc_map_.delay_shutdown = hid_desc_.find_by_suffix({U_PWR_SUM, U_DELAY_SHUTDOWN}, HID_REPORT_TYPE_FEATURE);
+  }
+  desc_map_.delay_reboot = hid_desc_.find_by_suffix({U_OUTPUT, U_DELAY_REBOOT}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.delay_reboot) {
+    desc_map_.delay_reboot = hid_desc_.find_by_suffix({U_PWR_SUM, U_DELAY_REBOOT}, HID_REPORT_TYPE_FEATURE);
+  }
+  desc_map_.delay_startup = hid_desc_.find_by_suffix({U_OUTPUT, U_DELAY_STARTUP}, HID_REPORT_TYPE_FEATURE);
+  if (!desc_map_.delay_startup) {
+    desc_map_.delay_startup = hid_desc_.find_by_suffix({U_PWR_SUM, U_DELAY_STARTUP}, HID_REPORT_TYPE_FEATURE);
+  }
+  desc_map_.i_manufacturer = hid_desc_.find_by_suffix({U_PWR_SUM, HID_USAGE_POW(HID_USAGE_POW_I_MANUFACTURER)}, HID_REPORT_TYPE_FEATURE);
+  desc_map_.i_product = hid_desc_.find_by_suffix({U_PWR_SUM, HID_USAGE_POW(HID_USAGE_POW_I_PRODUCT)}, HID_REPORT_TYPE_FEATURE);
+  desc_map_.i_serial = hid_desc_.find_by_suffix({U_PWR_SUM, HID_USAGE_POW(HID_USAGE_POW_I_SERIAL_NUMBER)}, HID_REPORT_TYPE_FEATURE);
+
+  // Collect PresentStatus bitfields across PowerSummary / PowerConverter / Battery / Output.
+  // Many APC descriptors declare the same PresentStatus report as both Input and Feature;
+  // deduplicate by (report_id, bit_offset) so each report is only polled once.
+  auto add_flag_unique = [](std::vector<const HidField *> &vec, const HidField *f) {
+    for (const HidField *existing : vec) {
+      if (existing->report_id == f->report_id && existing->bit_offset == f->bit_offset) {
+        return;
+      }
+    }
+    vec.push_back(f);
+  };
+
+  for (const auto &f : hid_desc_.fields()) {
+    if (f.report_type == HID_REPORT_TYPE_OUTPUT || f.bit_size != 1) {
+      continue;
+    }
+    if (!f.matches_context(U_PRESENT_STATUS, f.leaf_usage())) {
+      continue;
+    }
+    switch (f.leaf_usage()) {
+      case HID_USAGE_BAT(HID_USAGE_BAT_CHARGING):
+        add_flag_unique(desc_map_.flag_charging, &f);
+        break;
+      case HID_USAGE_BAT(HID_USAGE_BAT_DISCHARGING):
+        add_flag_unique(desc_map_.flag_discharging, &f);
+        break;
+      case HID_USAGE_BAT(HID_USAGE_BAT_AC_PRESENT):
+        add_flag_unique(desc_map_.flag_ac_present, &f);
+        break;
+      case HID_USAGE_BAT(HID_USAGE_BAT_BATTERY_PRESENT):
+        add_flag_unique(desc_map_.flag_battery_present, &f);
+        break;
+      case HID_USAGE_BAT(HID_USAGE_BAT_BELOW_REMAINING_CAP_LIMIT):
+        add_flag_unique(desc_map_.flag_below_capacity, &f);
+        break;
+      case HID_USAGE_POW(HID_USAGE_POW_SHUTDOWN_IMMINENT):
+        add_flag_unique(desc_map_.flag_shutdown_imminent, &f);
+        break;
+      case HID_USAGE_BAT(HID_USAGE_BAT_NEED_REPLACEMENT):
+        add_flag_unique(desc_map_.flag_need_replacement, &f);
+        break;
+      case HID_USAGE_POW(HID_USAGE_POW_OVERLOAD):
+        add_flag_unique(desc_map_.flag_overload, &f);
+        break;
+      case HID_USAGE_POW(HID_USAGE_POW_BUCK):
+        add_flag_unique(desc_map_.flag_buck, &f);
+        break;
+      case HID_USAGE_POW(HID_USAGE_POW_BOOST):
+        add_flag_unique(desc_map_.flag_boost, &f);
+        break;
+      case HID_USAGE_POW(HID_USAGE_POW_INTERNAL_FAILURE):
+        add_flag_unique(desc_map_.flag_internal_failure, &f);
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+const ApcHidProtocol::HidReport *ApcHidProtocol::get_cached_report(std::map<uint16_t, HidReport> &cache,
+                                                                   uint8_t report_type, uint8_t report_id) {
+  uint16_t key = (static_cast<uint16_t>(report_type) << 8) | report_id;
+  auto it = cache.find(key);
+  if (it != cache.end()) {
+    return it->second.data.empty() ? nullptr : &it->second;
+  }
+
+  HidReport report;
+  bool feature_first = (report_type == HID_REPORT_TYPE_FEATURE);
+  if (read_hid_report(report_id, report, feature_first)) {
+    auto res = cache.emplace(key, std::move(report));
+    return &res.first->second;
+  }
+
+  // Cache negative result for this poll cycle to avoid repeated failed USB transfers
+  cache.emplace(key, HidReport{});
+  return nullptr;
+}
+
+bool ApcHidProtocol::read_field_raw(std::map<uint16_t, HidReport> &cache,
+                                    const HidField *field, int32_t &raw_out) {
+  if (!field) {
+    return false;
+  }
+  const HidReport *rep = get_cached_report(cache, field->report_type, field->report_id);
+  if (!rep) {
+    return false;
+  }
+  return HidDescriptorParser::extract_raw(*field, rep->data.data(), rep->data.size(), raw_out);
+}
+
+bool ApcHidProtocol::read_field_physical(std::map<uint16_t, HidReport> &cache,
+                                         const HidField *field, float &val_out) {
+  int32_t raw = 0;
+  if (!read_field_raw(cache, field, raw)) {
+    return false;
+  }
+  val_out = HidDescriptorParser::to_physical(*field, raw);
+  return true;
+}
+
+bool ApcHidProtocol::read_flag_any(std::map<uint16_t, HidReport> &cache,
+                                   const std::vector<const HidField *> &fields,
+                                   bool &any_read) {
+  bool result = false;
+  for (const HidField *f : fields) {
+    int32_t raw = 0;
+    if (read_field_raw(cache, f, raw)) {
+      any_read = true;
+      if (raw != 0) {
+        result = true;
+      }
+    }
+  }
+  return result;
+}
+
+void ApcHidProtocol::read_usb_strings_and_firmware(UpsData &data, std::map<uint16_t, HidReport> &cache) {
+  int32_t idx = 0;
+  std::string str;
+
+  // Manufacturer string
+  uint8_t mfr_idx = 3;
+  if (read_field_raw(cache, desc_map_.i_manufacturer, idx) && idx > 0 && idx < 255) {
+    mfr_idx = static_cast<uint8_t>(idx);
+  }
+  if (parent_->usb_get_string_descriptor(mfr_idx, str) == ESP_OK && !str.empty()) {
+    static_cache_.manufacturer = str;
+  }
+
+  // Product / model + firmware string (e.g. "Smart-UPS 1500 FW:653.18.D USB FW:7.4")
+  uint8_t prod_idx = 1;
+  if (read_field_raw(cache, desc_map_.i_product, idx) && idx > 0 && idx < 255) {
+    prod_idx = static_cast<uint8_t>(idx);
+  }
+  str.clear();
+  if (parent_->usb_get_string_descriptor(prod_idx, str) == ESP_OK && !str.empty()) {
+    note_product_layout(str);
+    size_t fw_pos = str.find(" FW:");
+    if (fw_pos != std::string::npos) {
+      static_cache_.model = str.substr(0, fw_pos);
+      std::string fw_rest = str.substr(fw_pos + 4);
+      size_t usb_fw_pos = fw_rest.find("USB FW:");
+      if (usb_fw_pos != std::string::npos) {
+        std::string main_fw = fw_rest.substr(0, usb_fw_pos);
+        while (!main_fw.empty() && main_fw.back() == ' ') main_fw.pop_back();
+        static_cache_.firmware_version = main_fw;
+        static_cache_.firmware_aux = fw_rest.substr(usb_fw_pos + 7);
+        while (!static_cache_.firmware_aux.empty() && static_cache_.firmware_aux.back() == ' ') {
+          static_cache_.firmware_aux.pop_back();
+        }
+      } else {
+        static_cache_.firmware_version = fw_rest;
+      }
+    } else {
+      static_cache_.model = str;
+    }
+  }
+
+  // Serial number string
+  uint8_t ser_idx = 2;
+  if (read_field_raw(cache, desc_map_.i_serial, idx) && idx > 0 && idx < 255) {
+    ser_idx = static_cast<uint8_t>(idx);
+  }
+  str.clear();
+  if (parent_->usb_get_string_descriptor(ser_idx, str) == ESP_OK && !str.empty()) {
+    static_cache_.serial_number = str;
+  }
+
+  // Battery chemistry string
+  if (read_field_raw(cache, desc_map_.battery_chemistry, idx) && idx > 0 && idx < 255) {
+    str.clear();
+    if (parent_->usb_get_string_descriptor(static_cast<uint8_t>(idx), str) == ESP_OK && !str.empty()) {
+      static_cache_.battery_type = str;
+    }
+  }
+}
+
+bool ApcHidProtocol::read_data_via_descriptor(UpsData &data) {
+  std::map<uint16_t, HidReport> cache;
+  bool any = false;
+  float val = NAN;
+  int32_t raw = 0;
+
+  // Refresh static/config fields on first poll and periodically (every 12 polls)
+  const bool refresh_static = (!static_cache_.populated || (descriptor_poll_count_ % 12 == 0));
+  descriptor_poll_count_++;
+
+  // --- Dynamic Power & Battery Metrics ---
+  if (read_field_physical(cache, desc_map_.battery_level, val) && val >= 0.0f && val <= 100.0f) {
+    data.battery.level = val;
+    any = true;
+  }
+
+  if (read_field_raw(cache, desc_map_.battery_runtime, raw) && raw > 0 && raw < 24 * 3600) {
+    data.battery.runtime_minutes = static_cast<float>(raw) / 60.0f;
+    any = true;
+  } else if (desc_map_.battery_runtime_alt && desc_map_.battery_runtime_alt != desc_map_.battery_runtime &&
+             read_field_raw(cache, desc_map_.battery_runtime_alt, raw) && raw > 0 && raw < 24 * 3600) {
+    data.battery.runtime_minutes = static_cast<float>(raw) / 60.0f;
+    any = true;
+  }
+
+  if (read_field_physical(cache, desc_map_.input_voltage, val) && val >= 0.0f && val < 400.0f) {
+    data.power.input_voltage = val;
+    any = true;
+  }
+
+  if (read_field_physical(cache, desc_map_.output_voltage, val) && val >= 0.0f && val < 400.0f) {
+    data.power.output_voltage = val;
+    any = true;
+  }
+
+  if (read_field_physical(cache, desc_map_.input_frequency, val) &&
+      val >= FREQUENCY_MIN_VALID && val <= FREQUENCY_MAX_VALID) {
+    data.power.frequency = val;
+    any = true;
+  }
+
+  if (read_field_physical(cache, desc_map_.output_frequency, val) &&
+      val >= FREQUENCY_MIN_VALID && val <= FREQUENCY_MAX_VALID) {
+    data.power.output_frequency = val;
+    any = true;
+  }
+
+  if (read_field_physical(cache, desc_map_.load_percent, val) && val >= 0.0f && val <= 150.0f) {
+    data.power.load_percent = val;
+    any = true;
+  }
+
+  if (read_field_physical(cache, desc_map_.battery_voltage, val) && val > 5.0f && val < 200.0f) {
+    data.battery.voltage = val;
+    any = true;
+  }
+
+  if (read_field_raw(cache, desc_map_.battery_temperature, raw)) {
+    float temp_c = HidDescriptorParser::to_celsius(*desc_map_.battery_temperature, raw);
+    if (temp_c > -20.0f && temp_c < 120.0f) {
+      data.battery.temperature = temp_c;
+      any = true;
+    }
+  }
+
+  if (read_field_raw(cache, desc_map_.line_fail_cause, raw)) {
+    data.power.last_transfer_reason = map_apc_line_fail_cause(raw);
+    any = true;
+  }
+
+  if (read_field_raw(cache, desc_map_.battery_test, raw)) {
+    std::string tr = map_hid_test_result(raw);
+    if (!tr.empty()) {
+      data.test.ups_test_result = tr;
+      any = true;
+    }
+  }
+
+  if (read_field_raw(cache, desc_map_.audible_alarm, raw)) {
+    std::string bs = map_hid_beeper_status(raw);
+    if (!bs.empty()) {
+      data.config.beeper_status = bs;
+      any = true;
+    }
+  }
+
+  // --- PresentStatus Bitfields ---
+  bool any_status = false;
+  bool charging = read_flag_any(cache, desc_map_.flag_charging, any_status);
+  bool discharging = read_flag_any(cache, desc_map_.flag_discharging, any_status);
+  bool ac_present = read_flag_any(cache, desc_map_.flag_ac_present, any_status);
+  bool bat_present_read = false;
+  bool battery_present = read_flag_any(cache, desc_map_.flag_battery_present, bat_present_read);
+  if (!bat_present_read) {
+    battery_present = true;
+  }
+  any_status = any_status || bat_present_read;
+  bool below_capacity = read_flag_any(cache, desc_map_.flag_below_capacity, any_status);
+  bool shutdown_imminent = read_flag_any(cache, desc_map_.flag_shutdown_imminent, any_status);
+  bool need_replacement = read_flag_any(cache, desc_map_.flag_need_replacement, any_status);
+  bool overload = read_flag_any(cache, desc_map_.flag_overload, any_status);
+  bool buck = read_flag_any(cache, desc_map_.flag_buck, any_status);
+  bool boost = read_flag_any(cache, desc_map_.flag_boost, any_status);
+  bool internal_failure = read_flag_any(cache, desc_map_.flag_internal_failure, any_status);
+
+  if (any_status) {
+    any = true;
+    data.power.has_status_flags = true;
+    data.power.ac_present = ac_present;
+    data.power.overload = overload;
+    data.power.buck = buck;
+    data.power.boost = boost;
+    data.power.internal_failure = internal_failure;
+
+    data.battery.has_status_flags = true;
+    data.battery.is_charging = charging;
+    data.battery.is_discharging = discharging;
+    data.battery.below_capacity = below_capacity;
+    data.battery.shutdown_imminent = shutdown_imminent;
+    data.battery.need_replacement = need_replacement;
+    data.battery.present = battery_present;
+
+    if (ac_present && !discharging) {
+      data.power.status = status::ONLINE;
+      if (buck) data.power.status += " - Trim";
+      if (boost) data.power.status += " - Boost";
+    } else {
+      data.power.status = status::ON_BATTERY;
+    }
+    if (overload) data.power.status += " - Overload";
+    if (internal_failure) data.power.status += " - Fault";
+
+    if (charging) {
+      data.battery.status = battery_status::CHARGING;
+    } else if (discharging) {
+      data.battery.status = battery_status::DISCHARGING;
+    } else {
+      data.battery.status = battery_status::NORMAL;
+    }
+    if (shutdown_imminent) data.battery.status += battery_status::SHUTDOWN_IMMINENT_SUFFIX;
+    if (need_replacement) data.battery.status += battery_status::REPLACE_BATTERY_SUFFIX;
+    if (!battery_present && !ac_present) data.battery.status = battery_status::NOT_PRESENT;
+  }
+
+  // --- Timers / Delays ---
+  if (read_field_raw(cache, desc_map_.delay_shutdown, raw)) {
+    data.config.delay_shutdown = static_cast<int16_t>(raw);
+    data.test.timer_shutdown = static_cast<int16_t>(raw);
+  }
+  if (read_field_raw(cache, desc_map_.delay_reboot, raw)) {
+    data.config.delay_reboot = static_cast<int16_t>(raw);
+    data.test.timer_reboot = static_cast<int16_t>(raw);
+  }
+  if (read_field_raw(cache, desc_map_.delay_startup, raw)) {
+    data.config.delay_start = static_cast<int16_t>(raw);
+    data.test.timer_start = static_cast<int16_t>(raw);
+  }
+
+  // --- Static & Config Fields (refreshed periodically, re-applied every poll) ---
+  if (refresh_static && any) {
+    read_usb_strings_and_firmware(data, cache);
+
+    if (read_field_physical(cache, desc_map_.input_voltage_nominal, val) && val > 50.0f && val < 400.0f) {
+      static_cache_.input_voltage_nominal = val;
+    }
+    if (read_field_physical(cache, desc_map_.output_voltage_nominal, val) && val > 50.0f && val < 400.0f) {
+      static_cache_.output_voltage_nominal = val;
+    }
+    if (read_field_physical(cache, desc_map_.battery_voltage_nominal, val) && val > 5.0f && val < 200.0f) {
+      static_cache_.battery_voltage_nominal = val;
+    }
+    if (read_field_physical(cache, desc_map_.input_transfer_low, val) && val > 50.0f && val < 400.0f) {
+      static_cache_.input_transfer_low = val;
+    }
+    if (read_field_physical(cache, desc_map_.input_transfer_high, val) && val > 50.0f && val < 400.0f) {
+      static_cache_.input_transfer_high = val;
+    }
+    if (read_field_physical(cache, desc_map_.realpower_nominal, val) && val > 0.0f && val < 50000.0f) {
+      static_cache_.realpower_nominal = val;
+    }
+    if (read_field_physical(cache, desc_map_.apparent_power_nominal, val) && val > 0.0f && val < 50000.0f) {
+      static_cache_.apparent_power_nominal = val;
+    }
+    if (read_field_physical(cache, desc_map_.battery_charge_low, val) && val >= 0.0f && val <= 100.0f) {
+      static_cache_.battery_charge_low = val;
+    }
+    if (read_field_physical(cache, desc_map_.battery_charge_warning, val) && val >= 0.0f && val <= 100.0f) {
+      static_cache_.battery_charge_warning = val;
+    }
+    if (read_field_raw(cache, desc_map_.battery_runtime_low, raw) && raw >= 0 && raw < 24 * 3600) {
+      static_cache_.battery_runtime_low = static_cast<float>(raw) / 60.0f;
+    }
+    if (read_field_raw(cache, desc_map_.ups_mfr_date, raw) && raw > 0) {
+      std::string d = HidDescriptorParser::decode_hid_date(static_cast<uint16_t>(raw));
+      if (!d.empty()) static_cache_.ups_mfr_date = d;
+    }
+    if (read_field_raw(cache, desc_map_.battery_mfr_date, raw) && raw > 0) {
+      std::string d = HidDescriptorParser::decode_hid_date(static_cast<uint16_t>(raw));
+      if (!d.empty()) static_cache_.battery_mfr_date = d;
+    }
+    if (read_field_raw(cache, desc_map_.input_sensitivity, raw)) {
+      std::string s = map_apc_sensitivity(raw);
+      if (!s.empty()) static_cache_.input_sensitivity = s;
+    }
+
+    // Fallback model-based nominal power rating if the UPS didn't report ConfigActivePower
+    if (std::isnan(static_cache_.realpower_nominal) && !static_cache_.model.empty()) {
+      UpsData tmp;
+      detect_nominal_power_rating(static_cache_.model, tmp);
+      static_cache_.realpower_nominal = tmp.power.realpower_nominal;
+      if (std::isnan(static_cache_.apparent_power_nominal)) {
+        static_cache_.apparent_power_nominal = tmp.power.apparent_power_nominal;
+      }
+    }
+
+    static_cache_.populated = true;
+  }
+
+  if (static_cache_.populated) {
+    data.device.manufacturer = static_cache_.manufacturer;
+    data.device.model = static_cache_.model;
+    data.device.serial_number = static_cache_.serial_number;
+    data.device.firmware_version = static_cache_.firmware_version;
+    data.device.firmware_aux = static_cache_.firmware_aux;
+    data.device.mfr_date = static_cache_.ups_mfr_date;
+    data.battery.mfr_date = static_cache_.battery_mfr_date;
+    data.battery.type = static_cache_.battery_type;
+    data.power.input_voltage_nominal = static_cache_.input_voltage_nominal;
+    data.power.output_voltage_nominal = static_cache_.output_voltage_nominal;
+    data.battery.voltage_nominal = static_cache_.battery_voltage_nominal;
+    data.power.input_transfer_low = static_cache_.input_transfer_low;
+    data.power.input_transfer_high = static_cache_.input_transfer_high;
+    data.power.realpower_nominal = static_cache_.realpower_nominal;
+    data.power.apparent_power_nominal = static_cache_.apparent_power_nominal;
+    data.battery.charge_low = static_cache_.battery_charge_low;
+    data.battery.charge_warning = static_cache_.battery_charge_warning;
+    data.battery.runtime_low = static_cache_.battery_runtime_low;
+    data.config.input_sensitivity = static_cache_.input_sensitivity;
+  }
+
+  // Compute current real power load (W) when nominal power and load % are both available
+  if (!std::isnan(data.power.realpower_nominal) && !std::isnan(data.power.load_percent)) {
+    data.power.realpower_current = (data.power.realpower_nominal * data.power.load_percent) / 100.0f;
+  }
+
+  if (any) {
+    ESP_LOGI(APC_HID_TAG,
+             "APC HID: in=%.1fV out=%.1fV bat=%.1fV %.0f%% rt=%.1fm load=%.1f%% temp=%.1fC "
+             "inHz=%.1f outHz=%.1f status=\"%s\" xfer=\"%s\"",
+             data.power.input_voltage, data.power.output_voltage,
+             data.battery.voltage, data.battery.level, data.battery.runtime_minutes,
+             data.power.load_percent, data.battery.temperature,
+             data.power.frequency, data.power.output_frequency,
+             data.power.status.c_str(), data.power.last_transfer_reason.c_str());
+  }
+
   return any;
 }
 
@@ -2325,6 +3032,25 @@ void ApcHidProtocol::detect_nominal_power_rating(const std::string& model_name, 
   else if (model_lower.find("back-ups es 1400") != std::string::npos) {
     nominal_power_watts = 840.0f;  // 1400VA ≈ 840W
   }
+  else if (model_lower.find("smart-ups") != std::string::npos ||
+           model_lower.find("smartups") != std::string::npos) {
+    if (model_lower.find("750") != std::string::npos) {
+      nominal_power_watts = 500.0f;
+      data.power.apparent_power_nominal = 750.0f;
+    } else if (model_lower.find("1000") != std::string::npos) {
+      nominal_power_watts = 670.0f;
+      data.power.apparent_power_nominal = 1000.0f;
+    } else if (model_lower.find("1500") != std::string::npos) {
+      nominal_power_watts = 980.0f;
+      data.power.apparent_power_nominal = 1500.0f;
+    } else if (model_lower.find("2200") != std::string::npos) {
+      nominal_power_watts = 1980.0f;
+      data.power.apparent_power_nominal = 2200.0f;
+    } else if (model_lower.find("3000") != std::string::npos) {
+      nominal_power_watts = 2700.0f;
+      data.power.apparent_power_nominal = 3000.0f;
+    }
+  }
   
   // Generic fallback patterns for other APC Back-UPS models
   else if (model_lower.find("back-ups") != std::string::npos) {
@@ -2355,6 +3081,30 @@ void ApcHidProtocol::detect_nominal_power_rating(const std::string& model_name, 
 }
 
 bool ApcHidProtocol::read_timer_data(UpsData &data) {
+  if (descriptor_loaded_) {
+    // Timers were already read via the dynamic HID descriptor (e.g. 0x27/0x28/0x29 on Smart-UPS);
+    // do not poll Back-UPS hardcoded report IDs 0x40/0x41.
+    std::map<uint16_t, HidReport> cache;
+    int32_t raw = 0;
+    bool any = false;
+    if (read_field_raw(cache, desc_map_.delay_shutdown, raw)) {
+      data.config.delay_shutdown = static_cast<int16_t>(raw);
+      data.test.timer_shutdown = static_cast<int16_t>(raw);
+      any = true;
+    }
+    if (read_field_raw(cache, desc_map_.delay_reboot, raw)) {
+      data.config.delay_reboot = static_cast<int16_t>(raw);
+      data.test.timer_reboot = static_cast<int16_t>(raw);
+      any = true;
+    }
+    if (read_field_raw(cache, desc_map_.delay_startup, raw)) {
+      data.config.delay_start = static_cast<int16_t>(raw);
+      data.test.timer_start = static_cast<int16_t>(raw);
+      any = true;
+    }
+    return any;
+  }
+
   ESP_LOGD(APC_HID_TAG, "Reading APC timer countdown data");
   
   HidReport delay_shutdown_report;

@@ -12,6 +12,7 @@ struct BatteryData {
   float voltage{NAN};                  // Current battery voltage (V)
   float voltage_nominal{NAN};          // Nominal battery voltage (V)
   float runtime_minutes{NAN};          // Estimated runtime (minutes)
+  float temperature{NAN};              // Battery / internal UPS temperature (°C)
   
   // Battery thresholds
   float charge_low{NAN};               // Low battery threshold (%)
@@ -22,6 +23,15 @@ struct BatteryData {
   std::string status{};                // Battery status text
   std::string type{};                  // Battery chemistry type
   std::string mfr_date{};              // Battery manufacture date
+
+  // Authoritative HID PresentStatus battery flags
+  bool has_status_flags{false};
+  bool is_charging{false};
+  bool is_discharging{false};
+  bool below_capacity{false};
+  bool shutdown_imminent{false};
+  bool need_replacement{false};
+  bool present{true};
   
   // Validation and utility methods
   bool is_valid() const { 
@@ -29,6 +39,9 @@ struct BatteryData {
   }
   
   bool is_low() const {
+    if (has_status_flags && (below_capacity || shutdown_imminent)) {
+      return true;
+    }
     return !std::isnan(level) && !std::isnan(charge_low) && level <= charge_low;
   }
   

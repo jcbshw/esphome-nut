@@ -41,6 +41,12 @@ public:
     // String descriptors
     virtual esp_err_t get_string_descriptor(uint8_t string_index, 
                                           std::string& result) = 0;
+
+    // HID Report Descriptor (USB HID 1.11 GET_DESCRIPTOR type 0x22)
+    virtual esp_err_t get_hid_report_descriptor(std::vector<uint8_t>& descriptor) {
+        descriptor.clear();
+        return ESP_ERR_NOT_SUPPORTED;
+    }
     
     // Error information
     virtual std::string get_last_error() const = 0;

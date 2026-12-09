@@ -138,6 +138,13 @@ esp_err_t UpsHidComponent::get_string_descriptor(uint8_t string_index, std::stri
   return transport_->get_string_descriptor(string_index, result);
 }
 
+esp_err_t UpsHidComponent::get_hid_report_descriptor(std::vector<uint8_t>& descriptor) {
+  if (!transport_) {
+    return ESP_ERR_INVALID_STATE;
+  }
+  return transport_->get_hid_report_descriptor(descriptor);
+}
+
 bool UpsHidComponent::is_connected() const {
   return transport_ && transport_->is_connected();
 }
@@ -293,16 +300,28 @@ void UpsHidComponent::update_sensors() {
       value = ups_data_.battery.voltage;
     } else if (type == sensor_type::BATTERY_VOLTAGE_NOMINAL && !std::isnan(ups_data_.battery.voltage_nominal)) {
       value = ups_data_.battery.voltage_nominal;
+    } else if (type == sensor_type::BATTERY_CHARGE_LOW && !std::isnan(ups_data_.battery.charge_low)) {
+      value = ups_data_.battery.charge_low;
+    } else if (type == sensor_type::BATTERY_CHARGE_WARNING && !std::isnan(ups_data_.battery.charge_warning)) {
+      value = ups_data_.battery.charge_warning;
     } else if (type == sensor_type::RUNTIME && !std::isnan(ups_data_.battery.runtime_minutes)) {
       value = ups_data_.battery.runtime_minutes;
+    } else if (type == sensor_type::TEMPERATURE && !std::isnan(ups_data_.battery.temperature)) {
+      value = ups_data_.battery.temperature;
     } else if (type == sensor_type::INPUT_VOLTAGE && !std::isnan(ups_data_.power.input_voltage)) {
       value = ups_data_.power.input_voltage;
     } else if (type == sensor_type::INPUT_VOLTAGE_NOMINAL && !std::isnan(ups_data_.power.input_voltage_nominal)) {
       value = ups_data_.power.input_voltage_nominal;
     } else if (type == sensor_type::OUTPUT_VOLTAGE && !std::isnan(ups_data_.power.output_voltage)) {
       value = ups_data_.power.output_voltage;
+    } else if (type == sensor_type::OUTPUT_VOLTAGE_NOMINAL && !std::isnan(ups_data_.power.output_voltage_nominal)) {
+      value = ups_data_.power.output_voltage_nominal;
+    } else if (type == sensor_type::OUTPUT_FREQUENCY && !std::isnan(ups_data_.power.output_frequency)) {
+      value = ups_data_.power.output_frequency;
     } else if (type == sensor_type::LOAD_PERCENT && !std::isnan(ups_data_.power.load_percent)) {
       value = ups_data_.power.load_percent;
+    } else if (type == sensor_type::UPS_REALPOWER && !std::isnan(ups_data_.power.realpower_current)) {
+      value = ups_data_.power.realpower_current;
     } else if (type == sensor_type::FREQUENCY && !std::isnan(ups_data_.power.frequency)) {
       value = ups_data_.power.frequency;
     } else if (type == sensor_type::INPUT_TRANSFER_LOW && !std::isnan(ups_data_.power.input_transfer_low)) {
@@ -313,11 +332,11 @@ void UpsHidComponent::update_sensors() {
       value = ups_data_.battery.runtime_low;
     } else if (type == sensor_type::UPS_REALPOWER_NOMINAL && !std::isnan(ups_data_.power.realpower_nominal)) {
       value = ups_data_.power.realpower_nominal;
-    } else if (type == sensor_type::UPS_DELAY_SHUTDOWN && !std::isnan(ups_data_.config.delay_shutdown)) {
+    } else if (type == sensor_type::UPS_DELAY_SHUTDOWN && ups_data_.config.delay_shutdown != -1) {
       value = ups_data_.config.delay_shutdown;
-    } else if (type == sensor_type::UPS_DELAY_START && !std::isnan(ups_data_.config.delay_start)) {
+    } else if (type == sensor_type::UPS_DELAY_START && ups_data_.config.delay_start != -1) {
       value = ups_data_.config.delay_start;
-    } else if (type == sensor_type::UPS_DELAY_REBOOT && !std::isnan(ups_data_.config.delay_reboot)) {
+    } else if (type == sensor_type::UPS_DELAY_REBOOT && ups_data_.config.delay_reboot != -1) {
       value = ups_data_.config.delay_reboot;
     } else if (type == sensor_type::UPS_TIMER_REBOOT && ups_data_.test.timer_reboot != -1) {
       value = ups_data_.test.timer_reboot;
@@ -335,18 +354,45 @@ void UpsHidComponent::update_sensors() {
   
   // Update binary sensors
 #ifdef USE_BINARY_SENSOR
+  const bool online_state = ups_data_.power.has_status_flags
+      ? (ups_data_.power.ac_present && !ups_data_.battery.is_discharging)
+      : ups_data_.power.input_voltage_valid();
+  const bool charging_state = ups_data_.battery.has_status_flags
+      ? ups_data_.battery.is_charging
+      : (online_state && ups_data_.battery.is_valid() && !std::isnan(ups_data_.battery.level) && ups_data_.battery.level < 100.0f);
+  const bool discharging_state = ups_data_.battery.has_status_flags
+      ? ups_data_.battery.is_discharging
+      : !online_state;
+  const bool fault_state = ups_data_.power.internal_failure ||
+      ups_data_.power.is_input_out_of_range() ||
+      (!ups_data_.power.is_valid() && !ups_data_.battery.is_valid());
+
   for (auto& sensor_pair : binary_sensors_) {
     const std::string& type = sensor_pair.first;
     binary_sensor::BinarySensor* sensor = sensor_pair.second;
     
     bool state = false;
     
-    if (type == binary_sensor_type::ONLINE && ups_data_.power.input_voltage_valid()) {
-      state = true;
-    } else if (type == binary_sensor_type::ON_BATTERY && ups_data_.power.input_voltage_valid()) {
-      state = false; // Opposite of online
+    if (type == binary_sensor_type::ONLINE) {
+      state = online_state;
+    } else if (type == binary_sensor_type::ON_BATTERY) {
+      state = !online_state;
     } else if (type == binary_sensor_type::LOW_BATTERY) {
       state = ups_data_.battery.is_low();
+    } else if (type == binary_sensor_type::CHARGING) {
+      state = charging_state;
+    } else if (type == binary_sensor_type::DISCHARGING) {
+      state = discharging_state;
+    } else if (type == binary_sensor_type::OVERLOAD) {
+      state = ups_data_.power.is_overloaded();
+    } else if (type == binary_sensor_type::FAULT) {
+      state = fault_state;
+    } else if (type == binary_sensor_type::REPLACE_BATTERY) {
+      state = ups_data_.battery.need_replacement;
+    } else if (type == binary_sensor_type::BUCK) {
+      state = ups_data_.power.buck;
+    } else if (type == binary_sensor_type::BOOST) {
+      state = ups_data_.power.boost;
     }
     
     sensor->publish_state(state);
@@ -377,6 +423,8 @@ void UpsHidComponent::update_sensors() {
       value = ups_data_.config.beeper_status;
     } else if (type == text_sensor_type::INPUT_SENSITIVITY && !ups_data_.config.input_sensitivity.empty()) {
       value = ups_data_.config.input_sensitivity;
+    } else if (type == text_sensor_type::LAST_TRANSFER_REASON && !ups_data_.power.last_transfer_reason.empty()) {
+      value = ups_data_.power.last_transfer_reason;
     } else if (type == text_sensor_type::STATUS && !ups_data_.power.status.empty()) {
       value = ups_data_.power.status;
     } else if (type == text_sensor_type::PROTOCOL) {
@@ -672,42 +720,70 @@ void UpsHidComponent::set_fast_polling_mode(bool enable) {
 // Convenient state getters for lambda expressions (no sensor entities required)
 bool UpsHidComponent::is_online() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  // UPS is online when input voltage is valid (same logic as binary sensor update)
+  if (ups_data_.power.has_status_flags) {
+    return ups_data_.power.ac_present && !ups_data_.battery.is_discharging;
+  }
   return ups_data_.power.input_voltage_valid();
 }
 
 bool UpsHidComponent::is_on_battery() const {
-  std::lock_guard<std::mutex> lock(data_mutex_);
-  // UPS is on battery when NOT online (opposite of online state)
-  return !ups_data_.power.input_voltage_valid();
+  return !is_online();
 }
 
 bool UpsHidComponent::is_low_battery() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  // Use battery's built-in low battery detection
   return ups_data_.battery.is_low();
 }
 
 bool UpsHidComponent::is_charging() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  // Charging when online AND battery level is not 100%
+  if (ups_data_.battery.has_status_flags) {
+    return ups_data_.battery.is_charging;
+  }
   return ups_data_.power.input_voltage_valid() && 
          ups_data_.battery.is_valid() && 
          !std::isnan(ups_data_.battery.level) && 
          ups_data_.battery.level < 100.0f;
 }
 
+bool UpsHidComponent::is_discharging() const {
+  std::lock_guard<std::mutex> lock(data_mutex_);
+  if (ups_data_.battery.has_status_flags) {
+    return ups_data_.battery.is_discharging;
+  }
+  return !ups_data_.power.input_voltage_valid();
+}
+
 bool UpsHidComponent::has_fault() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  // Check for various fault conditions based on available data
-  return ups_data_.power.is_input_out_of_range() || 
+  return ups_data_.power.internal_failure ||
+         ups_data_.power.is_input_out_of_range() || 
          (!ups_data_.power.is_valid() && !ups_data_.battery.is_valid());
 }
 
 bool UpsHidComponent::is_overloaded() const {
   std::lock_guard<std::mutex> lock(data_mutex_);
-  // Use power's built-in overload detection
   return ups_data_.power.is_overloaded();
+}
+
+bool UpsHidComponent::is_buck() const {
+  std::lock_guard<std::mutex> lock(data_mutex_);
+  return ups_data_.power.buck;
+}
+
+bool UpsHidComponent::is_boost() const {
+  std::lock_guard<std::mutex> lock(data_mutex_);
+  return ups_data_.power.boost;
+}
+
+bool UpsHidComponent::needs_battery_replacement() const {
+  std::lock_guard<std::mutex> lock(data_mutex_);
+  return ups_data_.battery.need_replacement;
+}
+
+float UpsHidComponent::get_temperature() const {
+  std::lock_guard<std::mutex> lock(data_mutex_);
+  return ups_data_.battery.temperature;
 }
 
 float UpsHidComponent::get_battery_level() const {

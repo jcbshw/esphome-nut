@@ -22,6 +22,7 @@ TEXT_SENSOR_TYPES = [
     "firmware_version",
     "ups_beeper_status",
     "input_sensitivity",
+    "last_transfer_reason",
     # Additional missing text sensor types from NUT analysis
     "battery_status",
     "battery_type",

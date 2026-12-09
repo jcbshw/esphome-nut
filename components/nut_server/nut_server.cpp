@@ -467,12 +467,18 @@ void NutServerComponent::handle_list_var(NutClient &client, const std::string &a
   
   // Standard NUT variables mapping to actual UPS data
   std::vector<std::string> variables = {
-    "ups.mfr", "ups.model", "ups.status", "ups.serial", "ups.firmware",
-    "battery.charge", "battery.voltage", "battery.voltage.nominal", "battery.runtime",
-    "input.voltage", "input.voltage.nominal", "input.frequency", 
-    "input.transfer.low", "input.transfer.high",
-    "output.voltage", "output.voltage.nominal", 
-    "ups.load", "ups.realpower.nominal", "ups.power.nominal"
+    "ups.mfr", "ups.mfr.date", "ups.model", "ups.status", "ups.serial",
+    "ups.firmware", "ups.firmware.aux", "ups.beeper.status", "ups.test.result",
+    "battery.charge", "battery.charge.low", "battery.charge.warning",
+    "battery.voltage", "battery.voltage.nominal",
+    "battery.runtime", "battery.runtime.low",
+    "battery.temperature", "battery.type", "battery.mfr.date",
+    "input.voltage", "input.voltage.nominal", "input.frequency",
+    "input.transfer.low", "input.transfer.high", "input.transfer.reason",
+    "input.sensitivity",
+    "output.voltage", "output.voltage.nominal", "output.frequency",
+    "ups.load", "ups.realpower", "ups.realpower.nominal", "ups.power.nominal",
+    "ups.delay.shutdown", "ups.delay.reboot", "ups.delay.start"
   };
   
   for (const auto &var : variables) {
@@ -768,11 +774,29 @@ std::string NutServerComponent::get_ups_var(const std::string &var_name) {
     if (var_name == "ups.firmware" && !ups_data.device.firmware_version.empty()) {
       return ups_data.device.firmware_version;
     }
+    if (var_name == "ups.firmware.aux" && !ups_data.device.firmware_aux.empty()) {
+      return ups_data.device.firmware_aux;
+    }
+    if (var_name == "ups.mfr.date" && !ups_data.device.mfr_date.empty()) {
+      return ups_data.device.mfr_date;
+    }
+    if (var_name == "ups.beeper.status" && !ups_data.config.beeper_status.empty()) {
+      return ups_data.config.beeper_status;
+    }
+    if (var_name == "ups.test.result" && !ups_data.test.ups_test_result.empty()) {
+      return ups_data.test.ups_test_result;
+    }
     
     // Battery variables
     if (var_name == "battery.charge") {
       float battery_level = ups_hid_->get_battery_level();
       if (battery_level >= 0) return std::to_string(static_cast<int>(battery_level));
+    }
+    if (var_name == "battery.charge.low" && !std::isnan(ups_data.battery.charge_low)) {
+      return std::to_string(static_cast<int>(ups_data.battery.charge_low));
+    }
+    if (var_name == "battery.charge.warning" && !std::isnan(ups_data.battery.charge_warning)) {
+      return std::to_string(static_cast<int>(ups_data.battery.charge_warning));
     }
     if (var_name == "battery.voltage" && !std::isnan(ups_data.battery.voltage)) {
       return format_nut_value(std::to_string(ups_data.battery.voltage));
@@ -783,6 +807,18 @@ std::string NutServerComponent::get_ups_var(const std::string &var_name) {
     if (var_name == "battery.runtime") {
       float runtime_minutes = ups_hid_->get_runtime_minutes();
       if (runtime_minutes > 0) return std::to_string(static_cast<int>(runtime_minutes * 60));
+    }
+    if (var_name == "battery.runtime.low" && !std::isnan(ups_data.battery.runtime_low)) {
+      return std::to_string(static_cast<int>(ups_data.battery.runtime_low * 60));
+    }
+    if (var_name == "battery.temperature" && !std::isnan(ups_data.battery.temperature)) {
+      return format_nut_value(std::to_string(ups_data.battery.temperature));
+    }
+    if (var_name == "battery.type" && !ups_data.battery.type.empty()) {
+      return ups_data.battery.type;
+    }
+    if (var_name == "battery.mfr.date" && !ups_data.battery.mfr_date.empty()) {
+      return ups_data.battery.mfr_date;
     }
     
     // Input power variables
@@ -802,6 +838,12 @@ std::string NutServerComponent::get_ups_var(const std::string &var_name) {
     if (var_name == "input.transfer.high" && !std::isnan(ups_data.power.input_transfer_high)) {
       return format_nut_value(std::to_string(ups_data.power.input_transfer_high));
     }
+    if (var_name == "input.transfer.reason" && !ups_data.power.last_transfer_reason.empty()) {
+      return ups_data.power.last_transfer_reason;
+    }
+    if (var_name == "input.sensitivity" && !ups_data.config.input_sensitivity.empty()) {
+      return ups_data.config.input_sensitivity;
+    }
     
     // Output power variables
     if (var_name == "output.voltage") {
@@ -811,17 +853,34 @@ std::string NutServerComponent::get_ups_var(const std::string &var_name) {
     if (var_name == "output.voltage.nominal" && !std::isnan(ups_data.power.output_voltage_nominal)) {
       return format_nut_value(std::to_string(ups_data.power.output_voltage_nominal));
     }
+    if (var_name == "output.frequency" && !std::isnan(ups_data.power.output_frequency)) {
+      return format_nut_value(std::to_string(ups_data.power.output_frequency));
+    }
     
     // Load and power variables
     if (var_name == "ups.load") {
       float load_percent = ups_hid_->get_load_percent();
-      if (load_percent >= 0) return std::to_string(static_cast<int>(load_percent));
+      if (load_percent >= 0) return format_nut_value(std::to_string(load_percent));
+    }
+    if (var_name == "ups.realpower" && !std::isnan(ups_data.power.realpower_current)) {
+      return format_nut_value(std::to_string(ups_data.power.realpower_current));
     }
     if (var_name == "ups.realpower.nominal" && !std::isnan(ups_data.power.realpower_nominal)) {
       return std::to_string(static_cast<int>(ups_data.power.realpower_nominal));
     }
     if (var_name == "ups.power.nominal" && !std::isnan(ups_data.power.apparent_power_nominal)) {
       return std::to_string(static_cast<int>(ups_data.power.apparent_power_nominal));
+    }
+
+    // Delays
+    if (var_name == "ups.delay.shutdown" && ups_data.config.delay_shutdown >= 0) {
+      return std::to_string(ups_data.config.delay_shutdown);
+    }
+    if (var_name == "ups.delay.reboot" && ups_data.config.delay_reboot >= 0) {
+      return std::to_string(ups_data.config.delay_reboot);
+    }
+    if (var_name == "ups.delay.start" && ups_data.config.delay_start >= 0) {
+      return std::to_string(ups_data.config.delay_start);
     }
   }
   
@@ -970,6 +1029,31 @@ std::string NutServerComponent::get_ups_status() const {
   if (ups_hid_->is_charging()) {
     if (!status.empty()) status += " ";
     status += "CHRG";  // Charging
+  }
+
+  if (ups_hid_->is_discharging()) {
+    if (!status.empty()) status += " ";
+    status += "DISCHRG";  // Discharging
+  }
+
+  if (ups_hid_->is_buck()) {
+    if (!status.empty()) status += " ";
+    status += "TRIM";  // AVR Trim
+  }
+
+  if (ups_hid_->is_boost()) {
+    if (!status.empty()) status += " ";
+    status += "BOOST";  // AVR Boost
+  }
+
+  if (ups_hid_->is_overloaded()) {
+    if (!status.empty()) status += " ";
+    status += "OVER";  // Overload
+  }
+
+  if (ups_hid_->needs_battery_replacement()) {
+    if (!status.empty()) status += " ";
+    status += "RB";  // Replace Battery
   }
   
   if (ups_hid_->has_fault()) {

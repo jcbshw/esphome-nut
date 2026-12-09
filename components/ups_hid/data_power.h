@@ -18,14 +18,25 @@ struct PowerData {
   // Output power metrics
   float output_voltage{NAN};           // Current output voltage (V)
   float output_voltage_nominal{NAN};   // Nominal output voltage (V)
+  float output_frequency{NAN};         // Output frequency (Hz)
   float load_percent{NAN};             // Current load percentage (0-100%)
   
   // Power ratings and capabilities
+  float realpower_current{NAN};        // Current/estimated real power load (W)
   float realpower_nominal{NAN};        // Nominal real power rating (W)
   float apparent_power_nominal{NAN};   // Nominal apparent power rating (VA)
   
   // Power status information
   std::string status{};                // Power status text (Online, On Battery, etc.)
+  std::string last_transfer_reason{};  // Last transfer to battery / switchover cause
+
+  // Authoritative HID PresentStatus power flags
+  bool has_status_flags{false};
+  bool ac_present{false};
+  bool overload{false};
+  bool buck{false};                    // AVR Trim active
+  bool boost{false};                   // AVR Boost active
+  bool internal_failure{false};
   
   // Power quality indicators
   bool input_voltage_valid() const {
@@ -47,7 +58,7 @@ struct PowerData {
   }
   
   bool is_overloaded() const {
-    return !std::isnan(load_percent) && load_percent > 95.0f;
+    return overload || (!std::isnan(load_percent) && load_percent > 95.0f);
   }
   
   bool has_load_info() const {

@@ -177,15 +177,21 @@ namespace sensor_type {
     static constexpr const char* BATTERY_LEVEL = "battery_level";
     static constexpr const char* BATTERY_VOLTAGE = "battery_voltage";
     static constexpr const char* BATTERY_VOLTAGE_NOMINAL = "battery_voltage_nominal";
+    static constexpr const char* BATTERY_CHARGE_LOW = "battery_charge_low";
+    static constexpr const char* BATTERY_CHARGE_WARNING = "battery_charge_warning";
     static constexpr const char* RUNTIME = "runtime";
+    static constexpr const char* TEMPERATURE = "temperature";
     static constexpr const char* INPUT_VOLTAGE = "input_voltage";
     static constexpr const char* INPUT_VOLTAGE_NOMINAL = "input_voltage_nominal";
     static constexpr const char* OUTPUT_VOLTAGE = "output_voltage";
+    static constexpr const char* OUTPUT_VOLTAGE_NOMINAL = "output_voltage_nominal";
+    static constexpr const char* OUTPUT_FREQUENCY = "output_frequency";
     static constexpr const char* LOAD_PERCENT = "load_percent";
     static constexpr const char* FREQUENCY = "frequency";
     static constexpr const char* INPUT_TRANSFER_LOW = "input_transfer_low";
     static constexpr const char* INPUT_TRANSFER_HIGH = "input_transfer_high";
     static constexpr const char* BATTERY_RUNTIME_LOW = "battery_runtime_low";
+    static constexpr const char* UPS_REALPOWER = "ups_realpower";
     static constexpr const char* UPS_REALPOWER_NOMINAL = "ups_realpower_nominal";
     static constexpr const char* UPS_DELAY_SHUTDOWN = "ups_delay_shutdown";
     static constexpr const char* UPS_DELAY_START = "ups_delay_start";
@@ -200,11 +206,13 @@ namespace binary_sensor_type {
     static constexpr const char* ONLINE = "online";
     static constexpr const char* ON_BATTERY = "on_battery";
     static constexpr const char* LOW_BATTERY = "low_battery";
+    static constexpr const char* FAULT = "fault";
     static constexpr const char* OVERLOAD = "overload";
     static constexpr const char* BUCK = "buck";
     static constexpr const char* BOOST = "boost";
     static constexpr const char* CHARGING = "charging";
     static constexpr const char* DISCHARGING = "discharging";
+    static constexpr const char* REPLACE_BATTERY = "replace_battery";
     static constexpr const char* BYPASS_ACTIVE = "bypass_active";
 }
 
@@ -218,6 +226,7 @@ namespace text_sensor_type {
     static constexpr const char* UPS_TEST_RESULT = "ups_test_result";
     static constexpr const char* UPS_BEEPER_STATUS = "ups_beeper_status";
     static constexpr const char* INPUT_SENSITIVITY = "input_sensitivity";
+    static constexpr const char* LAST_TRANSFER_REASON = "last_transfer_reason";
     static constexpr const char* STATUS = "status";
     static constexpr const char* PROTOCOL = "protocol";
     static constexpr const char* BATTERY_MFR_DATE = "battery_mfr_date";

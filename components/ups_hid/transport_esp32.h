@@ -44,6 +44,8 @@ public:
     
     esp_err_t get_string_descriptor(uint8_t string_index, 
                                   std::string& result) override;
+
+    esp_err_t get_hid_report_descriptor(std::vector<uint8_t>& descriptor) override;
     
     std::string get_last_error() const override;
 
@@ -60,6 +62,7 @@ private:
         uint16_t product_id{0};
         uint16_t max_packet_size_in{0};
         uint16_t max_packet_size_out{0};
+        uint16_t hid_report_desc_len{0};
         usb_speed_t speed{USB_SPEED_LOW};
     };
     
