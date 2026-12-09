@@ -38,7 +38,15 @@ static const uint8_t APC_REPORT_ID_SENSITIVITY = 0x35;    // Input sensitivity (
 static const uint8_t APC_REPORT_ID_POWER_SUMMARY = 0x0C;   // PowerSummary.RemainingCapacity + RunTimeToEmpty
 static const uint8_t APC_REPORT_ID_PRESENT_STATUS = 0x16;  // PowerSummary.PresentStatus bitmap
 static const uint8_t APC_REPORT_ID_INPUT_VOLTAGE = 0x31;   // UPS.Input.Voltage
-static const uint8_t APC_REPORT_ID_LOAD_PERCENT = 0x50;    // UPS.PowerConverter.PercentLoad  
+static const uint8_t APC_REPORT_ID_LOAD_PERCENT = 0x50;    // UPS.PowerConverter.PercentLoad
+
+// Classic Smart-UPS (PID 0x0002, e.g. SUA1500RM) HID map from NUT usbhid-ups dumps.
+// These IDs are not the Back-UPS ES map above. Report 0x16 on this layout is Battery.Test.
+static const uint8_t APC_SMART_REPORT_PRESENT_STATUS = 0x07;
+static const uint8_t APC_SMART_REPORT_RUNTIME = 0x0D;          // PowerSummary.RunTimeToEmpty, seconds
+static const uint8_t APC_SMART_REPORT_RUNTIME_ALT = 0x19;      // Battery.RunTimeToEmpty, seconds
+static const uint8_t APC_SMART_REPORT_INPUT_VOLTAGE = 0x20;    // Input.Voltage (feature)
+static const uint8_t APC_SMART_REPORT_LOAD = 0x2C;             // Output.PercentLoad, exponent -1  
 static const uint8_t APC_REPORT_ID_OUTPUT_VOLTAGE = 0x09;  // PowerSummary.Voltage (legacy)
 static const uint8_t APC_REPORT_ID_FREQUENCY = 0x0D;       // Frequency information
 
@@ -169,9 +177,17 @@ bool ApcHidProtocol::read_data(UpsData &data) {
   ESP_LOGV(APC_HID_TAG, "Reading APC HID UPS data...");
   
   bool success = false;
-  
-  // CRITICAL FIX: Read NUT-compatible reports in the correct order first
-  // Device info will be read after successful HID communication
+  smart_status_applied_ = false;
+
+  uint16_t product_id = parent_->get_product_id();
+  if (product_id == 0x0003 || product_id == 0x0004) {
+    hid_layout_ = 1;
+  }
+
+  if (hid_layout_ == 1) {
+    success = read_smart_ups_reports(data);
+  } else {
+  // Back-UPS ES report map. Smart-UPS is probed afterwards and must overwrite these.
   
   // 1. Read PowerSummary report (MOST IMPORTANT - battery % + runtime)
   HidReport power_summary_report;
@@ -231,7 +247,14 @@ bool ApcHidProtocol::read_data(UpsData &data) {
   // Try to read frequency from HID reports
   read_frequency_data(data);
   ESP_LOGV(APC_HID_TAG, "Frequency: Not available on this UPS model");
-  
+
+  if (hid_layout_ != 0) {
+    if (read_smart_ups_reports(data)) {
+      success = true;
+    }
+  }
+  }  // hid_layout_ != 1
+
   // TIMING FIX: Only read USB string descriptors after successful HID communication
   // This ensures the device is ready and responsive before attempting descriptor access
   if (success) {
@@ -264,6 +287,7 @@ bool ApcHidProtocol::read_data(UpsData &data) {
       }
       data.device.model = model_name;
       ESP_LOGI(APC_HID_TAG, "Successfully read APC model from USB Product descriptor: \"%s\"", data.device.model.c_str());
+      note_product_layout(product_string);
       
       // Detect and set nominal power rating based on model name
       detect_nominal_power_rating(data.device.model, data);
@@ -275,8 +299,15 @@ bool ApcHidProtocol::read_data(UpsData &data) {
     // Read additional device information (serial, firmware, etc.)
     read_device_information(data);
     
-    // Read missing dynamic values identified from NUT analysis
-    read_missing_dynamic_values(data);
+    // Read missing dynamic values identified from NUT analysis.
+    // Skip on Smart-UPS: those report IDs belong to a different map.
+    if (hid_layout_ != 1) {
+      read_missing_dynamic_values(data);
+    }
+
+    if (hid_layout_ == 1 && !smart_status_applied_) {
+      read_smart_ups_reports(data);
+    }
     
     ESP_LOGV(APC_HID_TAG, "Successfully read UPS data");
   } else {
@@ -300,7 +331,182 @@ bool ApcHidProtocol::init_hid_communication() {
   return true;
 }
 
-bool ApcHidProtocol::read_hid_report(uint8_t report_id, HidReport &report) {
+static bool contains_ci(const std::string &hay, const char *needle) {
+  const size_t nlen = strlen(needle);
+  if (nlen == 0 || hay.size() < nlen) return false;
+  for (size_t i = 0; i + nlen <= hay.size(); i++) {
+    bool match = true;
+    for (size_t j = 0; j < nlen; j++) {
+      char a = hay[i + j];
+      char b = needle[j];
+      if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+      if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+      if (a != b) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return true;
+  }
+  return false;
+}
+
+static float smart_line_voltage(const ApcHidProtocol::HidReport &report) {
+  if (report.data.size() < 3) return NAN;
+  uint16_t raw = report.data[1] | (static_cast<uint16_t>(report.data[2]) << 8);
+  float volts = static_cast<float>(raw);
+  if (volts > 1000.0f && volts < 3000.0f) volts /= 10.0f;
+  if (volts > 50.0f && volts < 300.0f) return volts;
+  ESP_LOGW(APC_HID_TAG, "Smart-UPS input voltage raw 0x%04X is not a line voltage", raw);
+  return NAN;
+}
+
+static float smart_load_percent(const ApcHidProtocol::HidReport &report) {
+  if (report.data.size() < 2) return NAN;
+  uint16_t raw = report.data[1];
+  if (report.data.size() >= 3) raw |= (static_cast<uint16_t>(report.data[2]) << 8);
+  float load = static_cast<float>(raw);
+  // Output.PercentLoad unit exponent is -1 (357 -> 35.7%).
+  if (load > 100.0f && load <= 1000.0f) load /= 10.0f;
+  if (load >= 0.0f && load <= 100.0f) return load;
+  ESP_LOGW(APC_HID_TAG, "Smart-UPS load raw 0x%04X is not a percent", raw);
+  return NAN;
+}
+
+static bool smart_runtime_minutes(const ApcHidProtocol::HidReport &report, float &minutes) {
+  if (report.data.size() < 3) return false;
+  uint16_t seconds = report.data[1] | (static_cast<uint16_t>(report.data[2]) << 8);
+  if (seconds == 0 || seconds == 0xFFFF || seconds > 24 * 3600) return false;
+  minutes = static_cast<float>(seconds) / 60.0f;
+  return true;
+}
+
+void ApcHidProtocol::note_product_layout(const std::string &product) {
+  if (hid_layout_ >= 0) return;
+  if (contains_ci(product, "smart-ups") || contains_ci(product, "smartups")) {
+    hid_layout_ = 1;
+    ESP_LOGI(APC_HID_TAG, "Smart-UPS HID layout from product \"%s\"", product.c_str());
+  } else if (contains_ci(product, "back-ups") || contains_ci(product, "backups")) {
+    hid_layout_ = 0;
+    ESP_LOGI(APC_HID_TAG, "Back-UPS HID layout from product \"%s\"", product.c_str());
+  }
+}
+
+void ApcHidProtocol::apply_smart_present_status(const HidReport &report, UpsData &data) {
+  // Report 0x07 feature bits (classic Smart-UPS descriptor):
+  // 0 charging, 1 discharging, 2 ACPresent, 3 battery present, 4 below capacity,
+  // 6 shutdown imminent, 9 need replacement, 10 overload.
+  if (report.data.size() < 2) return;
+  uint8_t b0 = report.data[1];
+  uint8_t b1 = report.data.size() >= 3 ? report.data[2] : 0;
+  bool charging = (b0 & 0x01) != 0;
+  bool discharging = (b0 & 0x02) != 0;
+  bool ac_present = (b0 & 0x04) != 0;
+  bool battery_present = (b0 & 0x08) != 0;
+  bool below_capacity = (b0 & 0x10) != 0;
+  bool shutdown_imminent = (b0 & 0x40) != 0;
+  bool need_replacement = (b1 & 0x02) != 0;
+  bool overload = (b1 & 0x04) != 0;
+
+  // Same rule as Back-UPS PresentStatus: Online only when AC is present and
+  // the unit is not discharging. Existing Online/On Battery sensors follow
+  // input voltage, so clear it when this is not Online.
+  if (ac_present && !discharging) {
+    data.power.status = status::ONLINE;
+  } else {
+    data.power.input_voltage = NAN;
+    data.power.status = status::ON_BATTERY;
+  }
+
+  if (charging) {
+    data.battery.status = battery_status::CHARGING;
+  } else if (discharging) {
+    data.battery.status = battery_status::DISCHARGING;
+  } else {
+    data.battery.status = battery_status::NORMAL;
+  }
+  if (below_capacity || shutdown_imminent) {
+    if (shutdown_imminent) data.battery.status += battery_status::SHUTDOWN_IMMINENT_SUFFIX;
+  }
+  if (need_replacement) data.battery.status += battery_status::REPLACE_BATTERY_SUFFIX;
+  if (!battery_present && !ac_present) data.battery.status = battery_status::NOT_PRESENT;
+  if (overload) data.power.status += " - Overload";
+
+  smart_status_applied_ = true;
+  ESP_LOGI(APC_HID_TAG, "Smart-UPS PresentStatus 0x%02X%02X AC:%d Discharge:%d Charge:%d → \"%s\"",
+           b1, b0, ac_present, discharging, charging, data.power.status.c_str());
+}
+
+bool ApcHidProtocol::read_smart_ups_reports(UpsData &data) {
+  bool any = false;
+  HidReport report;
+
+  if (hid_layout_ == 1) {
+    if (read_hid_report(APC_REPORT_ID_POWER_SUMMARY, report)) {
+      parse_power_summary_report(report, data);
+      data.battery.runtime_minutes = NAN;
+      any = true;
+    }
+  }
+
+  // Input.Voltage is feature-only. A plausible value identifies this layout.
+  if (read_hid_report(APC_SMART_REPORT_INPUT_VOLTAGE, report, true)) {
+    float volts = smart_line_voltage(report);
+    if (!std::isnan(volts)) {
+      data.power.input_voltage = volts;
+      if (hid_layout_ != 1) {
+        data.battery.runtime_minutes = NAN;
+      }
+      hid_layout_ = 1;
+      any = true;
+      ESP_LOGI(APC_HID_TAG, "Smart-UPS input voltage: %.1fV", volts);
+    }
+  }
+
+  if (hid_layout_ != 1) return any;
+
+  if (read_hid_report(APC_SMART_REPORT_RUNTIME, report)) {
+    float minutes = NAN;
+    if (smart_runtime_minutes(report, minutes)) {
+      data.battery.runtime_minutes = minutes;
+      any = true;
+      ESP_LOGI(APC_HID_TAG, "Smart-UPS runtime: %.1f min", minutes);
+    }
+  }
+  if (std::isnan(data.battery.runtime_minutes) &&
+      read_hid_report(APC_SMART_REPORT_RUNTIME_ALT, report, true)) {
+    float minutes = NAN;
+    if (smart_runtime_minutes(report, minutes)) {
+      data.battery.runtime_minutes = minutes;
+      any = true;
+      ESP_LOGI(APC_HID_TAG, "Smart-UPS runtime (0x19): %.1f min", minutes);
+    }
+  }
+
+  if (read_hid_report(APC_SMART_REPORT_PRESENT_STATUS, report)) {
+    apply_smart_present_status(report, data);
+    any = true;
+  }
+
+  if (read_hid_report(APC_SMART_REPORT_LOAD, report, true)) {
+    float load = smart_load_percent(report);
+    if (!std::isnan(load)) {
+      data.power.load_percent = load;
+      any = true;
+      ESP_LOGI(APC_HID_TAG, "Smart-UPS load: %.1f%%", load);
+    }
+  } else {
+    data.power.load_percent = NAN;
+  }
+
+  ESP_LOGI(APC_HID_TAG, "Smart-UPS USB %04X:%04X voltage=%.1f load=%.1f runtime=%.1f status=\"%s\"",
+           parent_->get_vendor_id(), parent_->get_product_id(),
+           data.power.input_voltage, data.power.load_percent, data.battery.runtime_minutes,
+           data.power.status.c_str());
+  return any;
+}
+
+bool ApcHidProtocol::read_hid_report(uint8_t report_id, HidReport &report, bool feature_first) {
   // Check device connection before any HID communication
   if (!parent_->is_device_connected()) {
     ESP_LOGV(APC_HID_TAG, "Device not connected, skipping HID report 0x%02X", report_id);
@@ -312,32 +518,33 @@ bool ApcHidProtocol::read_hid_report(uint8_t report_id, HidReport &report) {
   size_t buffer_len = sizeof(buffer);
   esp_err_t ret;
   
-  // CRITICAL FIX: Try Input Report first (HID_REPORT_TYPE_INPUT) - this is what NUT uses for real-time data
-  // Based on NUT logs showing PowerSummary fields work with Input Reports
-  ESP_LOGV(APC_HID_TAG, "Trying Input report 0x%02X...", report_id);
-  ret = parent_->hid_get_report(HID_REPORT_TYPE_INPUT, report_id, buffer, &buffer_len, parent_->get_protocol_timeout());
+  const uint8_t first_type = feature_first ? HID_REPORT_TYPE_FEATURE : HID_REPORT_TYPE_INPUT;
+  const uint8_t second_type = feature_first ? HID_REPORT_TYPE_INPUT : HID_REPORT_TYPE_FEATURE;
+  const char *first_name = feature_first ? "Feature" : "Input";
+  const char *second_name = feature_first ? "Input" : "Feature";
+
+  ESP_LOGV(APC_HID_TAG, "Trying %s report 0x%02X...", first_name, report_id);
+  ret = parent_->hid_get_report(first_type, report_id, buffer, &buffer_len, parent_->get_protocol_timeout());
   if (ret == ESP_OK && buffer_len > 0) {
     report.report_id = report_id;
     report.data.assign(buffer, buffer + buffer_len);
-    ESP_LOGD(APC_HID_TAG, "HID Input report 0x%02X: received %zu bytes", report_id, buffer_len);
+    ESP_LOGD(APC_HID_TAG, "HID %s report 0x%02X: received %zu bytes", first_name, report_id, buffer_len);
     log_raw_data(buffer, buffer_len);
     return true;
   }
   
-  // Check connection again before trying Feature report
   if (!parent_->is_device_connected()) {
     ESP_LOGV(APC_HID_TAG, "Device disconnected during HID communication for report 0x%02X", report_id);
     return false;
   }
   
-  // Fall back to Feature Report (HID_REPORT_TYPE_FEATURE) for static/config data
-  buffer_len = sizeof(buffer); // Reset buffer length
-  ESP_LOGV(APC_HID_TAG, "Trying Feature report 0x%02X...", report_id);
-  ret = parent_->hid_get_report(HID_REPORT_TYPE_FEATURE, report_id, buffer, &buffer_len, parent_->get_protocol_timeout());
+  buffer_len = sizeof(buffer);
+  ESP_LOGV(APC_HID_TAG, "Trying %s report 0x%02X...", second_name, report_id);
+  ret = parent_->hid_get_report(second_type, report_id, buffer, &buffer_len, parent_->get_protocol_timeout());
   if (ret == ESP_OK && buffer_len > 0) {
     report.report_id = report_id;
     report.data.assign(buffer, buffer + buffer_len);
-    ESP_LOGD(APC_HID_TAG, "HID Feature report 0x%02X: received %zu bytes", report_id, buffer_len);
+    ESP_LOGD(APC_HID_TAG, "HID %s report 0x%02X: received %zu bytes", second_name, report_id, buffer_len);
     log_raw_data(buffer, buffer_len);
     return true;
   }
@@ -509,7 +716,7 @@ void ApcReportParser::parse_present_status_report(const HidReport &report, UpsDa
     overload = (second_byte & APC_PRESENT_OVERLOAD) != 0;  // Offset 8 = bit 0 of second byte
     ESP_LOGD(APC_HID_TAG, "Second status byte: 0x%02X, Overload: %d", second_byte, overload);
   }
-  
+
   // Update power status based on AC presence and discharging
   if (ac_present && !discharging) {
     // Note: Can't access parent_->get_fallback_nominal_voltage() in static method

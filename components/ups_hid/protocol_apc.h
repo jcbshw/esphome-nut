@@ -48,8 +48,15 @@ public:
 private:
 
   bool init_hid_communication();
-  bool read_hid_report(uint8_t report_id, HidReport &report);
+  bool read_hid_report(uint8_t report_id, HidReport &report, bool feature_first = false);
   bool write_hid_report(const HidReport &report);
+  bool read_smart_ups_reports(UpsData &data);
+  void apply_smart_present_status(const HidReport &report, UpsData &data);
+  void note_product_layout(const std::string &product);
+
+  // -1 unknown, 0 Back-UPS ES report map, 1 classic Smart-UPS HID report map
+  int hid_layout_{-1};
+  bool smart_status_applied_{false};
   
   void parse_status_report(const HidReport &report, UpsData &data);
   void parse_battery_report(const HidReport &report, UpsData &data);
