@@ -2,6 +2,7 @@
 
 import esphome.codegen as cg
 import esphome.config_validation as cv
+from esphome.components.esp32 import add_idf_component, idf_version
 from esphome.const import (
     CONF_ID,
     CONF_UPDATE_INTERVAL,
@@ -141,6 +142,10 @@ CONFIG_SCHEMA = cv.All(
 
 
 async def to_code(config):
+    # IDF 6.0 moved USB host to an external component
+    if idf_version() >= cv.Version(6, 0, 0):
+        add_idf_component(name="espressif/usb", ref="1.6.1")
+
     var = cg.new_Pvariable(config[CONF_ID])
     await cg.register_component(var, config)
 
